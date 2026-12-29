@@ -29,7 +29,6 @@
 1. Download `OsuGlassRust-0.2.39.exe` and place it in a writable folder.
 2. Launch osu! stable, then run OsuGlass.
 3. Press **Shift+Tab** to show the overlay. Open the gear icon to change its settings.
-4. For live PP, launch [tosu](https://github.com/tosuapp/tosu/releases) with its local API on port 24050.
 
 The language selection is saved automatically. Settings and recording sessions stay beside the executable.
 
