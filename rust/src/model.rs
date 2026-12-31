@@ -18,6 +18,8 @@ pub struct ReplayInfo {
     pub accuracy: f64,
     pub misses: u16,
     pub combo: u16,
+    pub hit_counts: Option<[u16; 3]>,
+    pub score: Option<u32>,
     pub replay_hash: String,
     pub timestamp: f64,
 }
@@ -69,8 +71,18 @@ pub struct Judgement {
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
+pub struct DifficultyProfile {
+    pub start_ms: f64,
+    pub levels: Vec<u8>,
+    pub peaks: Vec<[f64; 2]>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Analysis {
+    pub difficulty: DifficultyProfile,
     pub title: String,
+    pub replay_pp: Option<f64>,
     pub ar: f64,
     pub od: f64,
     pub cs: f64,
@@ -129,10 +141,83 @@ impl Session {
         })
     }
 }
+#[derive(Clone, Copy)]
+pub struct Theme {
+    pub name: &'static str,
+    pub surface: [u8; 3],
+    pub accent: [u8; 3],
+    pub secondary: [u8; 3],
+}
+
+pub const THEMES: [Theme; 8] = [
+    Theme {
+        name: "Sakura",
+        surface: [75, 32, 59],
+        accent: [255, 126, 180],
+        secondary: [255, 241, 249],
+    },
+    Theme {
+        name: "Cyberpunk",
+        surface: [14, 36, 68],
+        accent: [49, 217, 255],
+        secondary: [255, 40, 139],
+    },
+    Theme {
+        name: "Midnight",
+        surface: [17, 25, 70],
+        accent: [147, 116, 255],
+        secondary: [74, 102, 233],
+    },
+    Theme {
+        name: "Aurora",
+        surface: [9, 56, 60],
+        accent: [58, 231, 211],
+        secondary: [129, 255, 140],
+    },
+    Theme {
+        name: "Blood Moon",
+        surface: [43, 9, 16],
+        accent: [255, 65, 84],
+        secondary: [149, 8, 35],
+    },
+    Theme {
+        name: "Frost",
+        surface: [28, 55, 80],
+        accent: [135, 212, 255],
+        secondary: [222, 249, 255],
+    },
+    Theme {
+        name: "Amethyst",
+        surface: [53, 27, 84],
+        accent: [172, 101, 255],
+        secondary: [227, 182, 255],
+    },
+    Theme {
+        name: "Monochrome",
+        surface: [38, 38, 38],
+        accent: [249, 249, 249],
+        secondary: [145, 145, 145],
+    },
+];
+
+// Preserve only the user's colors. Layout and effect edits survive theme changes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct ThemeSelection {
+    name: String,
+    design: [u8; 3],
+    color: [u8; 3],
+    inner: [u8; 3],
+    outer: [u8; 3],
+    trail: Option<[u8; 3]>,
+    palette: [[u8; 3]; 3],
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    theme: Option<ThemeSelection>,
     pub language: crate::i18n::Language,
+    pub design_color: [u8; 3],
     pub opacity: [f32; 2],
     pub vertical: [f32; 2],
     pub horizontal: [f32; 2],
@@ -143,7 +228,9 @@ pub struct Settings {
     pub installation: Option<PathBuf>,
     pub downloads_directory: Option<PathBuf>,
     pub catalog_stars: Option<[f32; 2]>,
+    pub catalog_duration: Option<[u32; 2]>,
     pub catalog_genre: Option<u8>,
+    pub catalog_map_status: Option<String>,
     /// Preview playback volume in percent (0..=100).
     pub preview_volume: f32,
     pub gameplay: crate::gameplay::GameplaySettings,
@@ -152,6 +239,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             language: crate::i18n::Language::default(),
+            design_color: crate::DEFAULT_DESIGN_COLOR,
+            theme: None,
             opacity: [100.; 2],
             vertical: [50.; 2],
             horizontal: [0., 100.],
@@ -162,7 +251,9 @@ impl Default for Settings {
             installation: None,
             downloads_directory: None,
             catalog_stars: None,
+            catalog_duration: None,
             catalog_genre: None,
+            catalog_map_status: None,
             preview_volume: 100.,
             gameplay: crate::gameplay::GameplaySettings::default(),
         }
@@ -242,6 +333,44 @@ fn migrate_legacy_layout(value: &mut serde_json::Value) {
 }
 
 impl Settings {
+    pub fn theme(&self) -> Option<Theme> {
+        let active = self.theme.as_ref()?;
+        THEMES.into_iter().find(|t| t.name == active.name)
+    }
+
+    pub fn choose_theme(&mut self, theme: Option<Theme>) {
+        let g = &mut self.gameplay;
+        if let Some(t) = theme {
+            let saved = self.theme.get_or_insert_with(|| ThemeSelection {
+                name: String::new(),
+                design: self.design_color,
+                color: g.color,
+                inner: g.glow.color,
+                outer: g.glow.outer_color,
+                trail: g.key_trail_color,
+                palette: g.palette,
+            });
+            saved.name = t.name.into();
+            self.design_color = t.accent;
+            g.color = t.accent;
+            g.glow.color = t.accent;
+            g.glow.outer_color = t.secondary;
+            g.key_trail_color = Some(t.secondary);
+            g.palette = [
+                t.accent,
+                t.secondary,
+                std::array::from_fn(|i| ((t.accent[i] as u16 + t.secondary[i] as u16) / 2) as u8),
+            ];
+        } else if let Some(saved) = self.theme.take() {
+            self.design_color = saved.design;
+            g.color = saved.color;
+            g.glow.color = saved.inner;
+            g.glow.outer_color = saved.outer;
+            g.key_trail_color = saved.trail;
+            g.palette = saved.palette;
+        }
+    }
+
     pub fn load(root: &Path) -> Self {
         if let Ok(data) = fs::read(root.join("settings-rust.json")) {
             if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&data) {
@@ -312,119 +441,14 @@ impl Settings {
     }
 }
 
-pub fn metrics(session: &Session, tab: usize) -> (String, String, String, String, String) {
+pub fn raw_metrics(
+    session: &Session,
+    tab: usize,
+    peak: usize,
+) -> (String, String, String, String, String) {
     let (points, presses, duration) = session.source_parts();
+    let clock = session.playback_clock();
     let result = |a: &str, b: String, c: &str, d: String, n: String| (a.into(), b, c.into(), d, n);
-    if let Some(a) = &session.map_analysis {
-        if !a.hits.is_empty() {
-            let n = a.hits.len() as f64;
-            let mean = a.hits.iter().map(|h| h.error).sum::<f64>() / n;
-            let ur =
-                (a.hits.iter().map(|h| (h.error - mean).powi(2)).sum::<f64>() / n).sqrt() * 10.;
-            let early = a.hits.iter().filter(|h| h.error < -10.).count();
-            let late = a.hits.iter().filter(|h| h.error > 10.).count();
-            let aim: Vec<_> = a
-                .hits
-                .iter()
-                .filter_map(|h| h.aim.map(|p| p[0].hypot(p[1])))
-                .collect();
-            let qualifier = if a.relative {
-                tr(" Синхронизация оценочная.")
-            } else {
-                tr(" Оценка по кадрам повтора.")
-            };
-            match tab {
-                0 | 2 if !aim.is_empty() => {
-                    let average = aim.iter().sum::<f64>() / aim.len() as f64;
-                    let inside = aim.iter().filter(|v| **v <= a.radius).count();
-                    let jumps: Vec<_> = a
-                        .hits
-                        .iter()
-                        .filter(|h| h.distance >= 120.)
-                        .filter_map(|h| h.aim.map(|p| p[0].hypot(p[1])))
-                        .collect();
-                    let advice = if tab == 0 {
-                        tr("Сравните рассеяние при разных областях планшета. Для рекомендации в мм нужны размеры драйвера.").into()
-                    } else if jumps.is_empty() {
-                        tr("Для оценки джампов нужно больше длинных перемещений.").into()
-                    } else {
-                        crate::loc_format!(
-                            "Джампы ≥120 px: {}. Средняя ошибка: {:.1} px.", "Jumps ≥120 px: {}. Average error: {:.1} px.", "Jumps ≥120 px: {}. Durchschnittlicher Fehler: {:.1} px.",
-                            jumps.len(),
-                            jumps.iter().sum::<f64>() / jumps.len() as f64
-                        )
-                    };
-                    return result(
-                        tr("Средняя ошибка"),
-                        format!("{average:.1} px"),
-                        tr("В радиусе"),
-                        format!("{:.0}%", 100. * inside as f64 / aim.len() as f64),
-                        advice + qualifier,
-                    );
-                }
-                1 => {
-                    return result(
-                        tr("UR (оценка)"),
-                        format!("{ur:.1}"),
-                        tr("Центральные"),
-                        (a.hits.len() - early - late).to_string(),
-                        crate::loc_format!(
-                            "Ранние: {early}, поздние: {late}. Смещение {mean:+.1} мс.{qualifier}", "Early: {early}, late: {late}. Offset {mean:+.1} ms.{qualifier}", "Früh: {early}, spät: {late}. Abweichung {mean:+.1} ms.{qualifier}"
-                        ),
-                    )
-                }
-                3 => {
-                    return result(
-                        tr("AR карты"),
-                        format!("{:.1}", a.ar),
-                        tr("Без нажатия"),
-                        format!("{}/{}", a.misses, a.circles),
-                        crate::loc_format!("Сравните несколько карт разного AR и плотности.{qualifier}", "Compare beatmaps with different AR and density.{qualifier}", "Vergleiche Beatmaps mit unterschiedlichem AR und unterschiedlicher Dichte.{qualifier}"),
-                    )
-                }
-                4 | 5 => {
-                    let rapid: Vec<_> = a.hits.iter().filter(|h| h.bpm > 0.).collect();
-                    if tab == 4 && rapid.len() >= 2 {
-                        let mid = rapid.len() / 2;
-                        let avg = |v: &[&Hit]| {
-                            v.iter().map(|h| h.error.abs()).sum::<f64>() / v.len() as f64
-                        };
-                        return result(
-                            tr("Начало серии"),
-                            crate::loc_format!("{:.1} мс", "{:.1} ms", "{:.1} ms", avg(&rapid[..mid])),
-                            tr("Конец серии"),
-                            crate::loc_format!("{:.1} мс", "{:.1} ms", "{:.1} ms", avg(&rapid[mid..])),
-                            crate::loc_format!(
-                                "Сравнение быстрых объектов в первой и второй половине.{qualifier}", "Comparison of fast objects in the first and second halves.{qualifier}", "Vergleich schneller Objekte in der ersten und zweiten Hälfte.{qualifier}"
-                            ),
-                        );
-                    }
-                    if tab == 5 && !rapid.is_empty() {
-                        let peak = rapid.iter().map(|h| h.bpm).fold(0., f64::max);
-                        let accurate = rapid
-                            .iter()
-                            .filter(|h| h.error.abs() <= 30.)
-                            .map(|h| h.bpm)
-                            .fold(0., f64::max);
-                        return result(
-                            tr("Темп карты (пик)"),
-                            format!("{peak:.0} BPM"),
-                            tr("Точный темп (пик)"),
-                            if accurate > 0. {
-                                format!("{accurate:.0} BPM")
-                            } else {
-                                "—".into()
-                            },
-                            crate::loc_format!(
-                                "Темп рассчитан для 1/4. Тренируйте устойчивый тайминг.{qualifier}", "BPM uses 1/4 timing. Practice consistent timing.{qualifier}", "BPM basiert auf 1/4-Timing. Übe gleichmäßiges Timing.{qualifier}"
-                            ),
-                        );
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
     match tab {
         0 => {
             let span = if points.is_empty() {
@@ -488,13 +512,13 @@ pub fn metrics(session: &Session, tab: usize) -> (String, String, String, String
         }
         3 => result(
             tr("Время в игре"),
-            crate::loc_format!("{duration:.1} с", "{duration:.1} s", "{duration:.1} s"),
+            crate::loc_format!("{:.1} с", "{:.1} s", "{:.1} s", duration / clock),
             tr("Нажатия"),
             presses.len().to_string(),
             tr("Для оценки чтения нужны несколько карт разного AR.").into(),
         ),
         4 => {
-            let half = (duration / 2.).max(0.01);
+            let half = (duration / (2. * clock)).max(0.01);
             let first = presses.iter().filter(|p| p[0] < duration / 2.).count();
             result(
                 tr("Первая половина"),
@@ -505,15 +529,10 @@ pub fn metrics(session: &Session, tab: usize) -> (String, String, String, String
             )
         }
         _ => {
-            let mut bins = HashMap::new();
-            for p in presses {
-                *bins.entry(p[0] as i64).or_insert(0usize) += 1;
-            }
-            let peak = bins.values().copied().max().unwrap_or(0);
             let mut intervals: Vec<_> = presses
                 .windows(2)
                 .filter_map(|p| {
-                    let d = p[1][0] - p[0][0];
+                    let d = (p[1][0] - p[0][0]) / clock;
                     (p[0][2] == p[1][2] && d > 0. && d <= 0.5).then_some(d * 1000.)
                 })
                 .collect();
@@ -556,10 +575,11 @@ mod metric_tests {
             key_names: vec!["C".into(), "V".into()],
             ..Default::default()
         };
-        assert_eq!(metrics(&s, 0).1, "50.0%");
-        assert_eq!(metrics(&s, 1).0, "Клавиша C");
-        assert_eq!(metrics(&s, 4).1, "3.0 KPS");
-        assert_eq!(metrics(&s, 5).1, "3 KPS");
+        let first_card = |tab| crate::insights::Report::new(&s, tab).cards[0].clone();
+        assert_eq!(first_card(0).1, "50.0%");
+        assert_eq!(first_card(1).0, "Клавиша C");
+        assert_eq!(first_card(4).1, "3.0 KPS");
+        assert_eq!(first_card(5).1, "3 KPS");
     }
 
     #[test]

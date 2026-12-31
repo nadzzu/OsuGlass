@@ -8,12 +8,20 @@ const COLORS: [Color32; 4] = [
     Color32::from_rgb(229, 143, 181),
     Color32::from_rgb(234, 192, 135),
 ];
-fn color(kind: &str) -> Color32 {
+pub fn color(kind: &str) -> Color32 {
     match kind {
         "early" => Color32::LIGHT_BLUE,
         "late" => Color32::from_rgb(242, 167, 255),
         "aim" => Color32::from_rgb(255, 186, 135),
         _ => Color32::from_rgb(255, 113, 141),
+    }
+}
+fn accepts(filter: usize, kind: &str) -> bool {
+    match filter {
+        1 => matches!(kind, "early" | "late"),
+        2 => kind == "aim",
+        3 => kind == "miss",
+        _ => true,
     }
 }
 fn label(kind: &str) -> &str {
@@ -24,7 +32,7 @@ fn label(kind: &str) -> &str {
         _ => tr("Промах (оценка)"),
     }
 }
-fn stamp(t: f64) -> String {
+pub fn stamp(t: f64) -> String {
     format!(
         "{:02}:{:02}.{}",
         t as u32 / 60,
@@ -54,7 +62,10 @@ fn path_point(path: &[[f64; 2]], fraction: f64) -> [f64; 2] {
     *path.last().unwrap()
 }
 pub struct Viewer {
-    pub session: Session,
+    aspect: f32,
+    exact: bool,
+    filter: usize,
+    reveal_marker: bool,
     source: Review,
     pub analysis: Analysis,
     pub position: f64,
@@ -64,28 +75,38 @@ pub struct Viewer {
     last: Instant,
 }
 impl Viewer {
-    pub fn new(session: Session) -> Self {
+    pub fn new(session: &Session) -> Self {
         let source = session.source();
-        let analysis = session.map_analysis.clone().unwrap_or_default();
-        let mods = session
-            .replay
-            .as_ref()
-            .or(session.auto_replay.as_ref())
-            .map(|r| r.mods)
-            .unwrap_or(0);
-        let playback_clock = if session.review.is_some() || session.replay.is_some() {
-            if mods & (64 | 512) != 0 {
-                1.5
-            } else if mods & 256 != 0 {
-                0.75
-            } else {
-                1.0
+        let mut analysis = session.map_analysis.clone().unwrap_or_default();
+        let playback_clock = session.playback_clock();
+        if playback_clock != 1. {
+            // Older sessions stored marker offsets in map time. Use real milliseconds throughout.
+            analysis
+                .errors
+                .retain(|e| !matches!(e.kind.as_str(), "early" | "late"));
+            for h in &analysis.hits {
+                let error = h.error / playback_clock;
+                if error.abs() <= 10. {
+                    continue;
+                }
+                let idx = analysis.objects.partition_point(|o| {
+                    o.0 / analysis.rate() + analysis.offset < h.time - 0.00001
+                });
+                analysis.errors.push(crate::model::Mark {
+                    time: h.time + h.error / 1000.,
+                    kind: if error < 0. { "early" } else { "late" }.into(),
+                    target: analysis.objects.get(idx).map(|o| [o.1, o.2]),
+                    text: format!("Отклонение {error:+.1} мс"),
+                    ..Default::default()
+                });
             }
-        } else {
-            1.0
-        };
+            analysis.errors.sort_by(|a, b| a.time.total_cmp(&b.time));
+        }
         Self {
-            session,
+            aspect: session.screen_aspect.unwrap_or(16. / 9.).clamp(0.5, 5.) as f32,
+            exact: session.review.is_some() || session.replay.is_some(),
+            filter: 0,
+            reveal_marker: true,
             source,
             analysis,
             position: 0.,
@@ -98,8 +119,10 @@ impl Viewer {
     pub fn seek(&mut self, t: f64) {
         self.position = t.clamp(0., self.source.duration.max(0.));
         self.playing = false;
+        self.reveal_marker = true;
     }
-    pub fn ui(&mut self, ctx: &egui::Context) {
+    pub fn ui(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut back = false;
         let elapsed = self.last.elapsed().as_secs_f64();
         self.last = Instant::now();
         if self.playing {
@@ -108,20 +131,26 @@ impl Viewer {
             if self.position >= self.source.duration {
                 self.playing = false
             }
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
         }
-        let background = Color32::from_rgb(31, 20, 47);
+        let background = Color32::TRANSPARENT;
         egui::TopBottomPanel::top("review-header")
             .frame(
                 egui::Frame::new()
                     .fill(background)
-                    .inner_margin(egui::Margin::symmetric(18, 10)),
+                    .inner_margin(egui::Margin::symmetric(2, 4)),
             )
-            .show(ctx, |ui| {
-                ui.heading(if self.analysis.title.is_empty() {
-                    tr("Просмотр последней сессии")
-                } else {
-                    &self.analysis.title
+            .show_inside(ui, |ui| {
+                ui.horizontal(|ui| {
+                    back = ui.button(format!("← {}", tr("Аналитика"))).clicked();
+                    let title = if self.analysis.title.is_empty() {
+                        tr("Просмотр последней сессии")
+                    } else {
+                        &self.analysis.title
+                    };
+                    ui.add(egui::Label::new(egui::RichText::new(title).heading()).truncate())
+                        .on_hover_text(title);
                 });
                 ui.small(if self.analysis.play_objects.is_empty() {
                     tr("Карта ещё не синхронизирована")
@@ -131,16 +160,23 @@ impl Viewer {
                     tr("Игровой повтор · отметки ошибок по кадрам")
                 });
             });
+        let filters = [tr("Все"), tr("Тайминг"), tr("Аим"), tr("Промахи")];
         egui::TopBottomPanel::bottom("review-transport")
-            .exact_height(108.0)
+            .exact_height(120.0)
             .frame(
                 egui::Frame::new()
                     .fill(background)
-                    .inner_margin(egui::Margin::symmetric(18, 8)),
+                    .inner_margin(egui::Margin::symmetric(2, 4)),
             )
-            .show(ctx, |ui| {
+            .show_inside(ui, |ui| {
                 let dur = self.source.duration.max(0.001);
-                ui.small(tr("Шкала времени"));
+                ui.horizontal(|ui| {
+                    ui.small(tr("Шкала времени"));
+                    for (i, name) in filters.iter().enumerate() {
+                        self.reveal_marker |=
+                            ui.selectable_value(&mut self.filter, i, *name).changed();
+                    }
+                });
                 let (rect, response) = ui.allocate_exact_size(
                     Vec2::new(ui.available_width(), 24.0),
                     egui::Sense::click_and_drag(),
@@ -155,7 +191,12 @@ impl Viewer {
                     ],
                     Stroke::new(1.5_f32, Color32::from_rgb(105, 80, 135)),
                 );
-                for event in &self.analysis.errors {
+                for event in self
+                    .analysis
+                    .errors
+                    .iter()
+                    .filter(|e| accepts(self.filter, &e.kind))
+                {
                     let x = rect.left() + (event.time / dur).clamp(0.0, 1.0) as f32 * width;
                     painter.line_segment(
                         [
@@ -174,10 +215,12 @@ impl Viewer {
                     if let Some(pos) = response.interact_pointer_pos() {
                         let mut t = (pos.x - rect.left()) as f64 / width as f64 * dur;
                         if response.clicked() {
-                            if let Some(mark) =
-                                self.analysis.errors.iter().min_by(|a, b| {
-                                    (a.time - t).abs().total_cmp(&(b.time - t).abs())
-                                })
+                            if let Some(mark) = self
+                                .analysis
+                                .errors
+                                .iter()
+                                .filter(|e| accepts(self.filter, &e.kind))
+                                .min_by(|a, b| (a.time - t).abs().total_cmp(&(b.time - t).abs()))
                             {
                                 if (mark.time - t).abs() < dur * 6.0 / width as f64 {
                                     t = mark.time;
@@ -192,7 +235,7 @@ impl Viewer {
                     .add(egui::Slider::new(&mut self.position, 0.0..=dur).show_value(false))
                     .changed()
                 {
-                    self.playing = false;
+                    self.seek(self.position);
                 }
                 ui.horizontal(|ui| {
                     if ui
@@ -214,70 +257,104 @@ impl Viewer {
                         stamp(self.position / self.playback_clock),
                         stamp(dur / self.playback_clock)
                     ));
-                    ui.add_space(12.0);
+
                     egui::ComboBox::from_id_salt("speed")
                         .selected_text(format!("{}×", self.rate))
                         .show_ui(ui, |ui| {
-                            for rate in [0.5, 1.0, 2.0] {
+                            for rate in [0.25, 0.5, 0.75, 1.0, 1.5, 2.0] {
                                 ui.selectable_value(&mut self.rate, rate, format!("{rate}×"));
                             }
                         });
+                    if ui
+                        .button(crate::loc_format!("−2 с", "−2 s", "−2 s"))
+                        .on_hover_text(tr("За 2 с до момента"))
+                        .clicked()
+                    {
+                        self.seek(self.position - 2. * self.playback_clock);
+                        self.last = Instant::now();
+                        self.playing = true;
+                    }
                 });
             });
         egui::SidePanel::right("review-errors")
-            .default_width(310.0)
-            .min_width(220.0)
-            .resizable(true)
-            .frame(egui::Frame::new().fill(background).inner_margin(12))
-            .show(ctx, |ui| {
+            .exact_width((ui.available_width() * 0.32).clamp(190., 340.))
+            .resizable(false)
+            .frame(egui::Frame::new().fill(background).inner_margin(6))
+            .show_inside(ui, |ui| {
+                let events: Vec<_> = self
+                    .analysis
+                    .errors
+                    .iter()
+                    .filter(|e| accepts(self.filter, &e.kind))
+                    .collect();
                 ui.heading(crate::loc_format!(
-                    "Ошибки · {}",
-                    "Errors · {}",
-                    "Fehler · {}",
-                    self.analysis.errors.len()
+                    "Отметки · {}",
+                    "Markers · {}",
+                    "Markierungen · {}",
+                    events.len()
                 ));
-                ui.small(tr("Раннее · позднее · аим · промах"));
+
                 let mut seek = None;
-                let row_height = 44.0;
-                egui::ScrollArea::vertical()
+                let row_height = if ui.available_width() < 245. {
+                    74.
+                } else {
+                    55.
+                };
+                if events.is_empty() {
+                    ui.small(tr("Нет отметок для этого фильтра"));
+                }
+                let mut list = egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show_rows(ui, row_height, self.analysis.errors.len(), |ui, range| {
-                        for i in range {
-                            let event = &self.analysis.errors[i];
-                            if ui
-                                .add_sized(
-                                    [ui.available_width(), row_height],
-                                    egui::Button::new(
-                                        egui::RichText::new(format!(
-                                            "{}  {}\n{}",
-                                            stamp(event.time.max(0.0) / self.playback_clock),
-                                            label(&event.kind),
-                                            crate::i18n::replay_detail(&event.text)
-                                        ))
-                                        .color(color(&event.kind)),
-                                    )
-                                    .frame(false),
+                    .id_salt(("markers", self.filter));
+                if self.reveal_marker {
+                    let index = events.partition_point(|e| e.time < self.position - 0.001);
+                    let step = row_height + ui.spacing().item_spacing.y;
+                    list = list.vertical_scroll_offset(
+                        ((index as f32 + 0.5) * step - ui.available_height() / 2.).max(0.),
+                    );
+                    self.reveal_marker = false;
+                }
+                list.show_rows(ui, row_height, events.len(), |ui, range| {
+                    for i in range {
+                        let event = events[i];
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), row_height],
+                                egui::Button::new(
+                                    egui::RichText::new(format!(
+                                        "{}  {}\n{}",
+                                        stamp(event.time.max(0.0) / self.playback_clock),
+                                        label(&event.kind),
+                                        crate::i18n::replay_detail(&event.text)
+                                    ))
+                                    .color(color(&event.kind)),
                                 )
-                                .clicked()
-                            {
-                                seek = Some(event.time);
-                            }
+                                .wrap()
+                                .selected((event.time - self.position).abs() < 0.05)
+                                .frame(true),
+                            )
+                            .clicked()
+                        {
+                            seek = Some(event.time);
                         }
-                    });
+                    }
+                });
                 if let Some(t) = seek {
                     self.seek(t);
+                    self.reveal_marker = false;
                 }
             });
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(background).inner_margin(12))
-            .show(ctx, |ui| {
+            .frame(egui::Frame::new().fill(background).inner_margin(4))
+            .show_inside(ui, |ui| {
                 let size = ui.available_size().max(Vec2::splat(1.0));
                 let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
                 self.draw(ui.painter(), rect);
             });
+        back
     }
     fn draw(&self, p: &egui::Painter, rect: Rect) {
-        let aspect = self.session.screen_aspect.unwrap_or(16. / 9.) as f32;
+        let aspect = self.aspect;
         let w = rect.width().min(rect.height() * aspect);
         let h = w / aspect;
         let game = Rect::from_center_size(rect.center(), Vec2::new(w, h));
@@ -294,7 +371,7 @@ impl Viewer {
             game.center().y - 184. * scale,
         );
         let xy = |x: f64, y: f64| Pos2::new(field.x + x as f32 * scale, field.y + y as f32 * scale);
-        let exact = self.session.review.is_some() || self.session.replay.is_some();
+        let exact = self.exact;
         let pointer = |p: &[f64; 4]| {
             if exact {
                 xy(p[1] * 512., p[2] * 384.)
@@ -321,11 +398,36 @@ impl Viewer {
             }
             let center = xy(o.x, o.y);
             let c = COLORS[o.color % COLORS.len()];
-            let hit = o
+            let judgement = o
                 .head_index
-                .and_then(|i| self.analysis.judgements.get(&i.to_string()))
-                .map(|j| j.time)
-                .unwrap_or(target + window);
+                .and_then(|i| self.analysis.judgements.get(&i.to_string()));
+            let hit = judgement.map(|j| j.time).unwrap_or(target + window);
+            if !self.playing
+                && (self.position - hit).abs() < 0.001
+                && judgement.is_some_and(|j| !j.miss)
+            {
+                let i = self.source.points.partition_point(|p| p[0] < hit - 0.00001);
+                if let Some(point) = self
+                    .source
+                    .points
+                    .get(i)
+                    .filter(|p| (p[0] - hit).abs() < 0.05)
+                {
+                    let cursor = pointer(point);
+                    let error = cursor.distance(center) / scale.max(0.001);
+                    let ink = Color32::from_rgb(255, 214, 153);
+                    p.circle_stroke(center, radius, Stroke::new(1.5_f32, ink));
+                    p.circle_filled(center, 2., ink);
+                    p.line_segment([center, cursor], Stroke::new(2_f32, ink));
+                    p.text(
+                        center - Vec2::new(0., radius + 3.),
+                        Align2::CENTER_BOTTOM,
+                        format!("{error:.1} px"),
+                        FontId::proportional(14.),
+                        ink,
+                    );
+                }
+            }
             let head = self.position < hit;
             if o.kind == "spinner" {
                 let r = 110. * scale;
@@ -408,7 +510,7 @@ impl Viewer {
         let end = self
             .source
             .points
-            .partition_point(|p| p[0] <= self.position);
+            .partition_point(|p| p[0] <= self.position + 0.00001);
         let start = self
             .source
             .points
@@ -428,12 +530,11 @@ impl Viewer {
                 Stroke::new(1.5_f32, Color32::WHITE),
             );
         }
-        for e in self
-            .analysis
-            .errors
-            .iter()
-            .filter(|e| e.time <= self.position + 0.04 && e.time >= self.position - 0.55)
-        {
+        for e in self.analysis.errors.iter().filter(|e| {
+            accepts(self.filter, &e.kind)
+                && e.time <= self.position + 0.04
+                && e.time >= self.position - 0.55
+        }) {
             if let Some(t) = e.target {
                 let target = xy(t[0], t[1]);
                 let stroke = Stroke::new(3.0_f32, color(&e.kind));
@@ -472,16 +573,20 @@ mod tests {
             points: vec![[0., 0.5, 0.5, 0.], [1., 0.6, 0.4, 0.]],
             ..Default::default()
         };
-        let mut viewer = Viewer::new(session);
+        let mut viewer = Viewer::new(&session);
         let context = egui::Context::default();
         let output = context.run(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 600.))),
                 ..Default::default()
             },
-            |ctx| viewer.ui(ctx),
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| viewer.ui(ui));
+            },
         );
         assert!(!output.shapes.is_empty());
+        assert_eq!(output.viewport_output.len(), 1);
+        assert!(output.viewport_output.contains_key(&egui::ViewportId::ROOT));
     }
     #[test]
     fn transport_remains_visible_with_many_errors() {
@@ -502,17 +607,25 @@ mod tests {
                 .collect(),
             ..Default::default()
         });
-        let mut viewer = Viewer::new(session);
+        let mut viewer = Viewer::new(&session);
         let context = egui::Context::default();
+        viewer.seek(43.);
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 560.));
         let output = context.run(
             egui::RawInput {
                 screen_rect: Some(screen),
                 ..Default::default()
             },
-            |ctx| viewer.ui(ctx),
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| viewer.ui(ui));
+            },
         );
-        for needle in ["Шкала времени", "Воспроизвести"] {
+        for needle in [
+            "Шкала времени",
+            "Воспроизвести",
+            "← Аналитика",
+            "00:43.0  Позднее",
+        ] {
             assert!(
                 output.shapes.iter().any(|shape| match &shape.shape {
                     Shape::Text(text) =>

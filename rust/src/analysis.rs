@@ -61,7 +61,7 @@ pub fn replay(path: &Path) -> Result<Session, String> {
     for c in &mut counts {
         *c = u16::from_le_bytes(read(&mut r)?)
     }
-    let _score = read::<4>(&mut r)?;
+    let score = u32::from_le_bytes(read(&mut r)?);
     let combo = u16::from_le_bytes(read(&mut r)?);
     let _perfect = read::<1>(&mut r)?;
     let mods = i32::from_le_bytes(read(&mut r)?);
@@ -130,6 +130,8 @@ pub fn replay(path: &Path) -> Result<Session, String> {
         mods,
         accuracy,
         misses: counts[5],
+        hit_counts: Some([counts[0], counts[1], counts[2]]),
+        score: Some(score),
         combo,
         replay_hash,
         timestamp,
@@ -259,6 +261,7 @@ fn curve(kind: &str, points: &[[f64; 2]], length: f64) -> Vec<[f64; 2]> {
 
 #[derive(Clone)]
 pub struct Map {
+    path: PathBuf,
     pub hash: String,
     pub title: String,
     pub ar: f64,
@@ -385,6 +388,7 @@ pub fn read_map(path: &Path) -> Result<Map, String> {
     }
     let field = |name: &str| fields.get(name).cloned().unwrap_or_default();
     Ok(Map {
+        path: path.to_owned(),
         hash: format!("{:x}", md5::compute(&data)),
         title: format!(
             "{} — {} [{}]",
@@ -510,6 +514,46 @@ fn metadata_matches(path: &Path, names: &HashSet<String>) -> bool {
                 .any(|title| names.contains(&normalize(&format!("{artist} - {title} [{version}]"))))
         })
 }
+pub(crate) fn live_map_path(root: &Path, title: &str) -> Option<PathBuf> {
+    let title = normalize(title);
+    let (song, version) = title.rsplit_once(" [")?;
+    let names = HashSet::from([title.clone()]);
+    // Standard stable folders start with the set ID. Avoid scanning every difficulty mid-play.
+    let mut matches = Vec::new();
+    for folder in fs::read_dir(songs(root)).ok()?.flatten() {
+        if !normalize(&folder.file_name().to_string_lossy()).ends_with(song) {
+            continue;
+        }
+        if let Ok(files) = fs::read_dir(folder.path()) {
+            for path in files.flatten().map(|file| file.path()) {
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("osu"))
+                    && metadata_matches(&path, &names)
+                {
+                    matches.push(path);
+                }
+            }
+        }
+    }
+    if matches.is_empty() {
+        // Unicode titles and custom folder names may only match the metadata.
+        for path in map_paths(root) {
+            if path
+                .file_stem()
+                .is_some_and(|stem| normalize(&stem.to_string_lossy()).ends_with(version))
+                && metadata_matches(&path, &names)
+            {
+                matches.push(path);
+                if matches.len() > 1 {
+                    return None;
+                }
+            }
+        }
+    }
+    (matches.len() == 1).then(|| matches.remove(0))
+}
+
 fn locate(root: &Path, titles: &[String], hash: Option<&str>) -> Result<Map, String> {
     let names: HashSet<_> = titles.iter().map(|s| normalize(s)).collect();
     let mut matches = Vec::new();
@@ -532,10 +576,11 @@ fn locate(root: &Path, titles: &[String], hash: Option<&str>) -> Result<Map, Str
         Err(tr("Не удалось однозначно найти локальную карту").into())
     }
 }
-fn offset(
+pub(crate) fn offset(
     times: &[f64],
     objects: &[&Object],
     positions: Option<&[[f64; 2]]>,
+    from_start: bool,
 ) -> Result<(f64, f64), String> {
     if times.len() < 6 || objects.len() < 6 {
         return Err(tr("Недостаточно нажатий для синхронизации").into());
@@ -557,6 +602,10 @@ fn offset(
         candidates.sort_by(f64::total_cmp);
         candidates.dedup_by(|a, b| (*a - *b).abs() < 0.003);
         for shift in candidates {
+            // Warm-up taps must not synchronize a new play to a later pattern.
+            if from_start && targets[0] + shift < -0.25 {
+                continue;
+            }
             let mut count = 0;
             let mut error = 0.0;
             let mut last = 0;
@@ -570,7 +619,7 @@ fn offset(
                     let spatial = positions
                         .map(|p| distance(p[i], [objects[j].x, objects[j].y]))
                         .unwrap_or(0.0);
-                    if spatial > 100.0 {
+                    if spatial > if from_start { 60. } else { 100. } {
                         continue;
                     }
                     let cost = (targets[j] - t).abs() + spatial * 0.0003;
@@ -656,12 +705,15 @@ pub fn analyze(session: &Session, map: &Map) -> Result<Analysis, String> {
     let (shift, rate) = if replay.is_some() {
         (0.0, 1.0)
     } else {
-        offset(&times, &objects, projected.as_deref())?
+        offset(&times, &objects, projected.as_deref(), false)?
     };
     let radius = 54.4 - 4.48 * map.cs;
     let window = (199.5 - 10. * map.od) / (1000. * rate);
+    let (replay_pp, difficulty) = crate::pp_meter::map_summary(&map.path, replay);
     let mut a = Analysis {
         title: map.title.clone(),
+        replay_pp,
+        difficulty,
         ar: map.ar,
         od: map.od,
         cs: map.cs,
@@ -1046,7 +1098,7 @@ mod tests {
         let refs: Vec<_> = objects.iter().collect();
         let times: Vec<_> = objects.iter().map(|o| o.time / 1.5 - 5.0).collect();
         let positions: Vec<_> = objects.iter().map(|o| [o.x, o.y]).collect();
-        let (shift, rate) = offset(&times, &refs, Some(&positions)).unwrap();
+        let (shift, rate) = offset(&times, &refs, Some(&positions), false).unwrap();
         assert!((shift + 5.0).abs() < 0.01);
         assert_eq!(rate, 1.5);
     }

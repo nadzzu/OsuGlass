@@ -56,6 +56,7 @@ impl TapTracker {
 #[derive(Default)]
 struct State {
     target: Option<(usize, [u32; 2])>,
+    pp: Option<crate::pp_meter::Feed>,
     tracker: TapTracker,
     stopped: bool,
 }
@@ -79,7 +80,15 @@ impl TapMeter {
                 if let Some((hwnd, keys)) = state.target {
                     let now = Instant::now();
                     if platform::is_foreground(hwnd) {
-                        state.tracker.observe(now, keys.map(platform::held));
+                        let down = keys.map(platform::held);
+                        if let (Some(feed), Some(previous)) = (&state.pp, state.tracker.previous) {
+                            for i in 0..2 {
+                                if down[i] && !previous[i] {
+                                    feed.press(now, platform::cursor());
+                                }
+                            }
+                        }
+                        state.tracker.observe(now, down);
                         true
                     } else {
                         state.tracker.suspend(now);
@@ -94,11 +103,17 @@ impl TapMeter {
         Self { state }
     }
 
-    pub fn update(&self, target: Option<(usize, [u32; 2])>, reset: bool) -> [KeyReadout; 2] {
+    pub fn update(
+        &self,
+        target: Option<(usize, [u32; 2])>,
+        reset: bool,
+        pp: Option<&crate::pp_meter::Feed>,
+    ) -> [KeyReadout; 2] {
         let Ok(mut state) = self.state.lock() else {
             return [KeyReadout::default(); 2];
         };
         let now = Instant::now();
+        state.pp = pp.cloned();
         if reset {
             state.tracker = TapTracker::default();
         }

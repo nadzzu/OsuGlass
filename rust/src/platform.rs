@@ -2,7 +2,10 @@ use std::{
     cell::RefCell,
     path::PathBuf,
     ptr::{null, null_mut},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Mutex,
+    },
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
@@ -28,9 +31,10 @@ use windows_sys::Win32::{
         WindowsAndMessaging::{
             EnumWindows, FindWindowExW, GetClassNameW, GetCursorPos, GetForegroundWindow,
             GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-            IsWindow, IsWindowVisible, SetWindowLongW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST,
-            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING,
-            SWP_NOSIZE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            IsWindow, IsWindowVisible, SetForegroundWindow, SetWindowLongW, SetWindowPos,
+            GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW,
         },
     },
 };
@@ -69,6 +73,82 @@ pub fn held(vk: u32) -> bool {
 pub fn is_foreground(hwnd: usize) -> bool {
     unsafe { GetForegroundWindow() as usize == hwnd }
 }
+// Reduce only the focused osu! client, once on opening. Never read the desktop DC.
+pub fn menu_background(game: &Game) -> Option<([i32; 4], eframe::egui::ColorImage)> {
+    use windows_sys::Win32::{Graphics::Gdi::*, UI::WindowsAndMessaging::GetClientRect};
+    let hwnd = game.hwnd as HWND;
+    if hwnd.is_null() || !is_foreground(game.hwnd) || !process_is_osu(game.pid) {
+        return None;
+    }
+    let mut origin = POINT { x: 0, y: 0 };
+    unsafe {
+        let mut client: RECT = std::mem::zeroed();
+        if GetClientRect(hwnd, &mut client) == 0 || ClientToScreen(hwnd, &mut origin) == 0 {
+            return None;
+        }
+        let (width, height) = (client.right, client.bottom);
+        if !(100..=16384).contains(&width) || !(100..=16384).contains(&height) {
+            return None;
+        }
+        let (w, h) = ((width / 10).min(512), (height / 10).min(288));
+        let mut pixels = vec![0u8; (4 * w * h) as usize];
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = w;
+        info.bmiHeader.biHeight = -h;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let src = GetDC(hwnd);
+        if src.is_null() {
+            return None;
+        }
+        let dc = CreateCompatibleDC(src);
+        let bitmap = CreateCompatibleBitmap(src, w, h);
+        let mut ok = false;
+        if !dc.is_null() && !bitmap.is_null() {
+            let old = SelectObject(dc, bitmap);
+            if !old.is_null() {
+                SetStretchBltMode(dc, HALFTONE);
+                SetBrushOrgEx(dc, 0, 0, null_mut());
+                let copied = StretchBlt(dc, 0, 0, w, h, src, 0, 0, width, height, SRCCOPY);
+                SelectObject(dc, old);
+                ok = copied != 0
+                    && GetDIBits(
+                        dc,
+                        bitmap,
+                        0,
+                        h as u32,
+                        pixels.as_mut_ptr().cast(),
+                        &mut info,
+                        DIB_RGB_COLORS,
+                    ) == h;
+            }
+        }
+        if !dc.is_null() {
+            DeleteDC(dc);
+        }
+        if !bitmap.is_null() {
+            DeleteObject(bitmap);
+        }
+        ReleaseDC(hwnd, src);
+        if !ok || !is_foreground(game.hwnd) {
+            return None;
+        }
+        let rgb = image::RgbImage::from_fn(w as u32, h as u32, |x, y| {
+            let i = (y as usize * w as usize + x as usize) * 4;
+            image::Rgb([pixels[i + 2], pixels[i + 1], pixels[i]])
+        });
+        if !rgb.as_raw().iter().any(|&v| v > 8) {
+            return None;
+        }
+        let blurred = image::imageops::blur(&rgb, 1.3);
+        Some((
+            [origin.x, origin.y, width, height],
+            eframe::egui::ColorImage::from_rgb([w as usize, h as usize], blurred.as_raw()),
+        ))
+    }
+}
+
 pub fn cursor() -> [f32; 2] {
     let mut p = POINT { x: 0, y: 0 };
     unsafe { GetCursorPos(&mut p) };
@@ -147,7 +227,7 @@ pub fn game() -> Option<Game> {
     }
     window_game(hwnd)
 }
-fn process_is_osu(pid: u32) -> bool {
+pub(crate) fn process_is_osu(pid: u32) -> bool {
     process_executable(pid)
         .and_then(|path| {
             path.file_name()
@@ -382,11 +462,63 @@ fn find_own_window(title: &str) -> HWND {
     }
 }
 
+const LIBRARY_WINDOW: &str = "Glass Rust library";
+static LIBRARY_INPUT: AtomicBool = AtomicBool::new(false);
+static LIBRARY_RETURN_FOCUS: AtomicUsize = AtomicUsize::new(0);
+
+fn overlay_style(style: u32, accepts_keyboard: bool) -> u32 {
+    let style = (style | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
+    if accepts_keyboard {
+        style & !WS_EX_NOACTIVATE
+    } else {
+        style | WS_EX_NOACTIVATE
+    }
+}
+
+/// Permit ordinary Windows keyboard focus only during an explicit search-field edit.
+pub fn set_library_input(active: bool) {
+    if LIBRARY_INPUT.swap(active, Ordering::Relaxed) == active {
+        return;
+    }
+    unsafe {
+        let hwnd = find_own_window(LIBRARY_WINDOW);
+        if active {
+            let previous = GetForegroundWindow();
+            LIBRARY_RETURN_FOCUS.store(
+                if previous == hwnd {
+                    0
+                } else {
+                    previous as usize
+                },
+                Ordering::Relaxed,
+            );
+            if !hwnd.is_null() {
+                nonactivating(LIBRARY_WINDOW);
+                SetForegroundWindow(hwnd);
+            }
+        } else {
+            let previous = LIBRARY_RETURN_FOCUS.swap(0, Ordering::Relaxed) as HWND;
+            if !hwnd.is_null() {
+                nonactivating(LIBRARY_WINDOW);
+                if !previous.is_null()
+                    && GetForegroundWindow() == hwnd
+                    && IsWindow(previous) != 0
+                    && IsWindowVisible(previous) != 0
+                {
+                    SetForegroundWindow(previous);
+                }
+            }
+        }
+    }
+}
+
 /// Adds the non-activating tool-window styles used by all overlay windows.
 /// Returns `true` when the window style had to be changed.
 unsafe fn ensure_overlay_style(hwnd: HWND) -> bool {
     let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-    let wanted = (style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
+    let accepts_keyboard =
+        LIBRARY_INPUT.load(Ordering::Relaxed) && window_title(hwnd) == LIBRARY_WINDOW;
+    let wanted = overlay_style(style, accepts_keyboard);
     if wanted == style {
         return false;
     }
@@ -415,6 +547,25 @@ pub fn nonactivating(title: &str) {
                 0,
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
+pub fn behind_panels(title: &str) {
+    nonactivating(title);
+    let background = find_own_window(title);
+    let gear = find_own_window("Glass Rust settings badge");
+    if !background.is_null() && !gear.is_null() {
+        unsafe {
+            SetWindowPos(
+                background,
+                gear,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             );
         }
     }
@@ -600,6 +751,18 @@ mod tests {
         Graphics::Gdi::{CreateRectRgn, DeleteObject, GetWindowRgn},
         UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP},
     };
+    #[test]
+    fn search_input_can_activate_only_its_tool_window() {
+        let original = WS_EX_APPWINDOW | WS_EX_NOACTIVATE;
+        let active = overlay_style(original, true);
+        assert_eq!(active & WS_EX_NOACTIVATE, 0);
+        assert_ne!(active & WS_EX_TOOLWINDOW, 0);
+        assert_eq!(active & WS_EX_APPWINDOW, 0);
+        let inactive = overlay_style(active, false);
+        assert_ne!(inactive & WS_EX_NOACTIVATE, 0);
+        assert_ne!(inactive & WS_EX_TOOLWINDOW, 0);
+    }
+
     #[test]
     fn overlay_titles_fullscreen_bounds_and_styles_are_classified() {
         for title in [

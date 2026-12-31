@@ -85,14 +85,43 @@ pub fn genre_label(genre: Option<u8>) -> &'static str {
         .map_or("Все жанры", |(_, label)| *label))
 }
 
+pub const STATUSES: &[(Option<&str>, &str)] = &[
+    (None, "Все статусы"),
+    (Some("ranked"), "Ranked"),
+    (Some("loved"), "Loved"),
+    (Some("qualified"), "Qualified"),
+    (Some("approved"), "Approved"),
+    (Some("pending"), "Pending"),
+    (Some("wip"), "WIP"),
+    (Some("graveyard"), "Graveyard"),
+];
+
+pub fn status_label(status: Option<&str>) -> &'static str {
+    tr(STATUSES
+        .iter()
+        .find(|(value, _)| *value == status)
+        .map_or("Все статусы", |(_, label)| *label))
+}
+
+impl Difficulty {
+    fn seconds(&self) -> Option<u32> {
+        self.total_length
+            .filter(|s| *s > 0)
+            .or(self.hit_length)
+            .filter(|s| *s > 0)
+    }
+
+    fn matches(&self, stars: Option<[f32; 2]>, duration: Option<[u32; 2]>) -> bool {
+        self.mode_int.is_none_or(|mode| mode == 0)
+            && stars.is_none_or(|[low, high]| (low..=high).contains(&self.difficulty_rating))
+            && duration
+                .is_none_or(|[low, high]| self.seconds().is_some_and(|s| (low..=high).contains(&s)))
+    }
+}
+
 impl BeatmapSet {
     pub fn duration_label(&self) -> String {
-        let duration = self.beatmaps.iter().filter_map(|difficulty| {
-            difficulty
-                .total_length
-                .or(difficulty.hit_length)
-                .filter(|length| *length > 0)
-        });
+        let duration = self.beatmaps.iter().filter_map(Difficulty::seconds);
         let Some(min) = duration.clone().min() else {
             return "—".into();
         };
@@ -121,14 +150,17 @@ pub fn search(
     query: &str,
     stars: Option<[f32; 2]>,
     genre: Option<u8>,
+    status: Option<&str>,
+    duration: Option<[u32; 2]>,
 ) -> Result<Vec<BeatmapSet>, String> {
     let query = query.trim();
     if query.is_empty() && genre.is_none() {
+        let status_parameter = format!("status={}", status.unwrap_or("ranked,loved"));
         let mut parameters = vec![
             "--data-urlencode",
             "amount=100",
             "--data-urlencode",
-            "status=ranked,loved",
+            &status_parameter,
         ];
         let (min, max);
         if let Some([low, high]) = stars {
@@ -136,8 +168,33 @@ pub fn search(
             max = format!("max_stars={high}");
             parameters.extend(["--data-urlencode", &min, "--data-urlencode", &max]);
         }
+        let length;
+        if let Some(range) = duration {
+            length = format!("filter={}", length_clause(range));
+            parameters.extend(["--data-urlencode", &length]);
+        }
         let bytes = request("https://mirror.hinamizawa.ai/api/v2/recommend", &parameters)?;
-        return parse_random(&bytes, stars);
+        let mut results = parse_random(&bytes, stars, duration)?;
+        results.retain(|set| status.is_none_or(|value| set.status == value));
+        return Ok(results);
+    }
+    if status.is_some() || duration.is_some() {
+        let status = status.or_else(|| query.is_empty().then_some("ranked"));
+        let parameters = search_parameters(query, stars, genre, status, duration);
+        let args: Vec<_> = parameters
+            .iter()
+            .flat_map(|value| ["--data-urlencode", value.as_str()])
+            .collect();
+        let bytes = request("https://mirror.hinamizawa.ai/api/v2/search", &args)?;
+        let mut results = parse_results(&bytes)?;
+        results.retain(|set| status.is_none_or(|s| set.status == s));
+        filter_sets(&mut results, stars, duration);
+        if query.is_empty() {
+            let random = RandomState::new();
+            results.sort_by_key(|set| random.hash_one(set.id));
+        }
+        results.truncate(50);
+        return Ok(results);
     }
     if stars.is_some() || genre.is_some() {
         let first = advanced_search(query, stars, genre, 0)?;
@@ -175,6 +232,46 @@ pub fn search(
         ],
     )?;
     parse_results(&bytes)
+}
+
+fn length_clause([low, high]: [u32; 2]) -> String {
+    format!("length >= {low} AND length <= {high}")
+}
+
+fn search_parameters(
+    query: &str,
+    stars: Option<[f32; 2]>,
+    genre: Option<u8>,
+    status: Option<&str>,
+    duration: Option<[u32; 2]>,
+) -> Vec<String> {
+    let mut clauses = Vec::new();
+    if let Some([low, high]) = stars {
+        clauses.push(format!("stars >= {low} AND stars <= {high}"));
+    }
+    if let Some(range) = duration {
+        clauses.push(length_clause(range));
+    }
+    let mut q = format!("q={query}");
+    if !clauses.is_empty() {
+        q.push_str(&format!(" [{}]", clauses.join(" AND ")));
+    }
+    let mut parameters = vec![
+        q,
+        if duration.is_some() {
+            "amount=100"
+        } else {
+            "amount=50"
+        }
+        .to_owned(),
+    ];
+    if let Some(status) = status {
+        parameters.push(format!("status={status}"));
+    }
+    if let Some(genre) = genre {
+        parameters.push(format!("genre={genre}"));
+    }
+    parameters
 }
 
 fn advanced_parameters(
@@ -250,25 +347,28 @@ fn parse_results(response: &[u8]) -> Result<Vec<BeatmapSet>, String> {
     serde_json::from_slice(response).map_err(|_| tr("Некорректный ответ каталога карт").to_owned())
 }
 
-fn matches_stars(difficulty: &Difficulty, [low, high]: [f32; 2]) -> bool {
-    difficulty.mode_int.is_none_or(|mode| mode == 0)
-        && (low..=high).contains(&difficulty.difficulty_rating)
+// The catalogue can return siblings that do not match the requested difficulty.
+fn filter_sets(sets: &mut Vec<BeatmapSet>, stars: Option<[f32; 2]>, duration: Option<[u32; 2]>) {
+    if stars.is_some() || duration.is_some() {
+        sets.retain_mut(|set| {
+            set.beatmaps.retain(|d| d.matches(stars, duration));
+            !set.beatmaps.is_empty()
+        });
+    }
 }
 
 fn parse_filtered(response: &[u8], stars: Option<[f32; 2]>) -> Result<FilteredSearch, String> {
     let mut result: FilteredSearch = serde_json::from_slice(response)
         .map_err(|_| tr("Некорректный ответ поиска карт").to_owned())?;
-    if let Some(stars) = stars {
-        result.beatmapsets.retain_mut(|set| {
-            set.beatmaps
-                .retain(|difficulty| matches_stars(difficulty, stars));
-            !set.beatmaps.is_empty()
-        });
-    }
+    filter_sets(&mut result.beatmapsets, stars, None);
     Ok(result)
 }
 
-fn parse_random(response: &[u8], stars: Option<[f32; 2]>) -> Result<Vec<BeatmapSet>, String> {
+fn parse_random(
+    response: &[u8],
+    stars: Option<[f32; 2]>,
+    duration: Option<[u32; 2]>,
+) -> Result<Vec<BeatmapSet>, String> {
     let rows: Vec<RandomDifficulty> = serde_json::from_slice(response)
         .map_err(|_| tr("Некорректный ответ случайной подборки").to_owned())?;
     let mut seen = HashSet::new();
@@ -281,22 +381,18 @@ fn parse_random(response: &[u8], stars: Option<[f32; 2]>) -> Result<Vec<BeatmapS
                 total_length: row.total_length,
                 hit_length: row.hit_length,
             };
-            if stars.is_some_and(|range| !matches_stars(&sample, range)) {
-                return None;
-            }
             let mut set = row.beatmapset;
-            if !seen.insert(set.id) {
-                return None;
-            }
-            if let Some(range) = stars {
-                set.beatmaps
-                    .retain(|difficulty| matches_stars(difficulty, range));
+            if stars.is_some() || duration.is_some() {
+                set.beatmaps.retain(|d| d.matches(stars, duration));
             }
             if set.beatmaps.is_empty() {
+                if !sample.matches(stars, duration) {
+                    return None;
+                }
                 set.beatmaps.push(sample);
                 set.sampled_difficulty = true;
             }
-            Some(set)
+            seen.insert(set.id).then_some(set)
         })
         .take(50)
         .collect())
@@ -346,10 +442,50 @@ mod tests {
             .beatmapsets;
         assert_eq!(sets[0].duration_label(), "3:05");
         let rows = br#"[{"difficulty_rating":5.5,"total_length":245,"beatmapset":{"id":1,"artist":"A","title":"B","creator":"C","status":"ranked"}},{"difficulty_rating":4.0,"hit_length":65,"beatmapset":{"id":2,"artist":"A","title":"B","creator":"C","status":"ranked"}},{"difficulty_rating":4.0,"beatmapset":{"id":3,"artist":"A","title":"B","creator":"C","status":"ranked"}}]"#;
-        let sets = parse_random(rows, None).unwrap();
+        let sets = parse_random(rows, None, None).unwrap();
         assert_eq!(sets[0].duration_label(), "4:05");
         assert_eq!(sets[1].duration_label(), "1:05");
         assert_eq!(sets[2].duration_label(), "—");
+    }
+    #[test]
+    fn duration_and_stars_must_match_the_same_standard_difficulty() {
+        let mut sets=parse_results(br#"[
+        {"id":1,"artist":"A","title":"B","creator":"C","status":"ranked","beatmaps":[
+        {"difficulty_rating":4.0,"total_length":120,"hit_length":99},
+        {"difficulty_rating":5.0,"total_length":0,"hit_length":180},
+        {"difficulty_rating":5.0,"total_length":181,"hit_length":140},
+        {"difficulty_rating":4.0,"mode_int":3,"total_length":140},
+        {"difficulty_rating":4.0}]},
+        {"id":2,"artist":"A","title":"B","creator":"C","status":"ranked","beatmaps":[
+        {"difficulty_rating":4.5,"total_length":119},{"difficulty_rating":5.1,"total_length":160}]}]"#).unwrap();
+        filter_sets(&mut sets, Some([4., 5.]), Some([120, 180]));
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets[0].beatmaps.len(), 2);
+        assert_eq!(sets[0].duration_label(), "2:00–3:00");
+        let params = search_parameters(
+            "blue",
+            Some([4., 5.]),
+            Some(3),
+            Some("loved"),
+            Some([120, 180]),
+        );
+        assert!(params.contains(
+            &"q=blue [stars >= 4 AND stars <= 5 AND length >= 120 AND length <= 180]".into()
+        ));
+        assert!(params.contains(&"genre=3".into()) && params.contains(&"status=loved".into()));
+        let params = search_parameters("blue", None, None, None, Some([120, 180]));
+        assert!(params.contains(&"q=blue [length >= 120 AND length <= 180]".into()));
+    }
+    #[test]
+    fn duration_filters_random_rows_before_deduplication() {
+        let rows=br#"[
+        {"difficulty_rating":4.5,"total_length":151,"beatmapset":{"id":1,"artist":"A","title":"B","creator":"C","status":"ranked"}},
+        {"difficulty_rating":4.5,"total_length":150,"beatmapset":{"id":1,"artist":"A","title":"B","creator":"C","status":"ranked"}},
+        {"difficulty_rating":4.5,"beatmapset":{"id":2,"artist":"A","title":"B","creator":"C","status":"ranked"}}]"#;
+        let sets = parse_random(rows, None, Some([150, 150])).unwrap();
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets[0].duration_label(), "2:30");
+        assert_eq!(parse_random(rows, None, None).unwrap().len(), 2);
     }
     #[test]
     fn recognizes_only_set_identifiers() {
@@ -366,15 +502,28 @@ mod tests {
     #[test]
     fn random_results_deduplicate_sets_and_limit_to_fifty() {
         let rows: Vec<_> = (0..60).flat_map(|id| (0..2).map(move |_| serde_json::json!({"difficulty_rating":5.2,"beatmapset":{"id":id+1,"artist":"Artist","title":"Title","creator":"Mapper","status":"ranked"}}))).collect();
-        let sets = parse_random(&serde_json::to_vec(&rows).unwrap(), Some([5.0, 6.0])).unwrap();
+        let sets =
+            parse_random(&serde_json::to_vec(&rows).unwrap(), Some([5.0, 6.0]), None).unwrap();
         assert_eq!(sets.len(), 50);
         assert_eq!(sets[49].id, 50);
         assert_eq!(sets[0].beatmaps[0].difficulty_rating, 5.2);
         assert!(
-            parse_random(&serde_json::to_vec(&rows).unwrap(), Some([6.0, 7.0]))
+            parse_random(&serde_json::to_vec(&rows).unwrap(), Some([6.0, 7.0]), None)
                 .unwrap()
                 .is_empty()
         );
+    }
+    #[test]
+    fn status_combines_with_genre_and_stars() {
+        for (status, _) in STATUSES {
+            if let Some(status) = status {
+                let params =
+                    search_parameters("artist", Some([4., 6.]), Some(3), Some(status), None);
+                assert!(params.contains(&format!("status={status}")));
+                assert!(params.contains(&"genre=3".to_owned()));
+                assert!(params.contains(&"q=artist [stars >= 4 AND stars <= 6]".to_owned()));
+            }
+        }
     }
     #[test]
     fn genre_and_star_filters_are_combined_for_search_and_discovery() {
